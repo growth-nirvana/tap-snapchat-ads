@@ -20,7 +20,7 @@
 import pytz
 import math
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 from dateutil import tz
 from urllib.parse import urlencode
 import singer
@@ -31,6 +31,9 @@ ALL_STATS_FIELDS = 'android_installs,attachment_avg_view_time_millis,attachment_
 
 LOGGER = singer.get_logger()
 BASE_URL = 'https://adsapi.snapchat.com/v1'
+
+# The ad accounts this run synced (ids), to check against the config's ad_account_ids at the end.
+SEEN_AD_ACCOUNTS = set()
 
 # Currently syncing sets the stream currently being delivered in the state.
 # If the integration is interrupted, this state property is used to identify
@@ -75,6 +78,8 @@ class SnapchatAds:
     targeting_country_ind = False
     targeting_group = None
     targeting_type = None
+    # Stats only: the entity whose series come under breakdown_stats (one call per parent).
+    breakdown = None
     children = []
 
     @staticmethod
@@ -195,7 +200,6 @@ class SnapchatAds:
                     if bookmark_field and (bookmark_field in transformed_record):
                         bookmark_date = transformed_record.get(bookmark_field)
                         bookmark_dttm = strptime_to_utc(bookmark_date)
-                        last_dttm = strptime_to_utc(last_datetime)
 
                         if not max_bookmark_value:
                             max_bookmark_value = last_datetime
@@ -205,11 +209,14 @@ class SnapchatAds:
                         if bookmark_dttm > max_bookmark_dttm:
                             max_bookmark_value = strftime(bookmark_dttm)
 
-                        # Keep only records whose bookmark is after the last_datetime
-                        if bookmark_dttm >= last_dttm:
-                            self.write_record(stream_name, transformed_record, \
-                                time_extracted=time_extracted)
-                            counter.increment()
+                        # Every record the API returned is written, also those older than the
+                        # bookmark: the entity streams are read whole (a load replaces each
+                        # account's rows with them) and a stats window re-read for late
+                        # conversions must come back whole, or its replace would lose the days
+                        # before the bookmark. Upstream dropped them (bookmark_dttm < last_dttm).
+                        self.write_record(stream_name, transformed_record, \
+                            time_extracted=time_extracted)
+                        counter.increment()
                     else:
                         self.write_record(stream_name, transformed_record, time_extracted=time_extracted)
                         counter.increment()
@@ -225,6 +232,12 @@ class SnapchatAds:
         new_dttm = dttm.astimezone(timezone).replace(
             minute=0, second=0, microsecond=0).astimezone(pytz.timezone('UTC')).strftime('%Y-%m-%dT%H:%M:%SZ')
         return new_dttm
+
+    @staticmethod
+    def local_midnight(day, timezone):
+        """Midnight at the start of a calendar day in the ad account's time zone, as UTC."""
+        local = datetime(day.year, day.month, day.day, tzinfo=timezone)
+        return local.astimezone(pytz.timezone('UTC')).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     # To reset hours in local
     def remove_hours_local(self, dttm, timezone):
@@ -249,22 +262,26 @@ class SnapchatAds:
         selected_profiles = config.get('org_account_ids', [])
 
         ids = []
+        listed = False
         url = BASE_URL + '/{stream_name}/{id}'
         for profile in selected_profiles:
             if isinstance(profile, dict):
+                org_id = profile.get('organisation_id') or profile.get('organization_id')
                 if stream_name == 'organizations':
-                    ids.append(profile.get('organisation_id'))
-                else:
-                    if parent_id == profile.get('organisation_id'):
-                        ids = profile.get('ad_accounts', [])
-                        break
+                    ids.append(org_id)
+                elif parent_id == org_id and profile.get('ad_accounts'):
+                    ids = list(profile['ad_accounts'])
+                    listed = True
+                    break
             else:
-                # Assume profile is a simple org ID string
+                # A plain organization id
                 if stream_name == 'organizations':
-                    ids.append(profile)
-        # WARN Logger to confirm if User has selected Ad accounts or if Ad accounts doesn't exist for org_id
-        if not ids and stream_name == 'adaccounts':
-            LOGGER.warn("No AD Accounts selected or exist for organisation id {}".format(parent_id))
+                    ids.append(str(profile).strip())
+        if stream_name == 'adaccounts' and not listed:
+            # An organization given by id alone (or with no ad accounts listed): all of its ad
+            # accounts, listed by the API. Upstream returned none here, so an org-ids-only
+            # config synced no ad account, campaign, ad or stats at all.
+            return None
         response_data = {stream_name: []}
         for profile_id in ids:
             formatted_url = url.format(id=profile_id, stream_name=stream_name)
@@ -352,7 +369,16 @@ class SnapchatAds:
 
         # Convert to datetimes in local/ad account timezone
         now_datetime = utils.now()
+        if config.get('end_date'):
+            # The last day to read (inclusive): windows end at its end, not now.
+            end_date_dttm = strptime_to_utc(config['end_date']) + timedelta(days=1)
+            if end_date_dttm < now_datetime:
+                now_datetime = end_date_dttm
         last_dttm = strptime_to_utc(last_datetime)
+        if config.get('lookback_days') not in (None, ''):
+            # Days of the stats re-read each run (Snapchat restates them as late conversions
+            # arrive); default: the longest attribution window.
+            attribution_window = int(config['lookback_days'])
 
         report_granularity = params.get('granularity', 'HOUR')
         if '_stats_' in stream_name:
@@ -364,8 +390,12 @@ class SnapchatAds:
             start_window = now_datetime - timedelta(days=attribution_window)
             if last_dttm < start_window:
                 start_window = last_dttm
-            # Set end window
-            end_window = start_window + timedelta(days=date_window_size)
+            # Never before the configured start_date (a lookback reaching past it on a first sync).
+            start_date_dttm = strptime_to_utc(start_date)
+            if start_window < start_date_dttm:
+                start_window = start_date_dttm
+            # Set end window (never past now, or past end_date's end)
+            end_window = min(start_window + timedelta(days=date_window_size), now_datetime)
 
         else:
             start_window = last_dttm
@@ -386,11 +416,17 @@ class SnapchatAds:
                 # Query parameter startDate and endDate must be in Eastern time zone
                 # API will error if future dates are requested
                 if report_granularity == 'DAY':
-                    window_start_dt_str = self.remove_hours_local(start_window, timezone)
-                    window_end_dt_str = self.remove_hours_local(end_window, timezone)
-                    if window_start_dt_str == window_end_dt_str:
-                        window_end_dt_str = self.remove_hours_local(end_window + timedelta(
-                            days=1), timezone)
+                    # Days are the ad account's calendar days: a window from day A to day B is
+                    # A's local midnight to B's (start_date 2026-03-01 starts at 2026-03-01
+                    # 00:00 local, not at the local time of UTC midnight, the day before). The
+                    # last window without an end_date runs to the end of the account's today.
+                    end_day = end_window.date()
+                    if end_window >= now_datetime and not config.get('end_date'):
+                        end_day = now_datetime.astimezone(timezone).date() + timedelta(days=1)
+                    window_start_dt_str = self.local_midnight(start_window.date(), timezone)
+                    window_end_dt_str = self.local_midnight(end_day, timezone)
+                    if window_start_dt_str >= window_end_dt_str:
+                        window_end_dt_str = self.local_midnight(start_window.date() + timedelta(days=1), timezone)
                 else:
                     window_start_dt_str = self.remove_minutes_local(start_window, timezone)
                     window_end_dt_str = self.remove_minutes_local(end_window, timezone)
@@ -451,10 +487,12 @@ class SnapchatAds:
                     data = {}
                     try:
                         # checks if profiles are selected, if not extracts data for all orgs and ad_accounts
+                        data = None
                         if config.get('org_account_ids', []) and stream_name in ['organizations', 'ad_accounts']:
                             data = self.extract_selected_profile_data(config, client, data_key_array, parent_id)
-                            data['request_status'] = 'SUCCESS'
-                        else:
+                            if data is not None:
+                                data['request_status'] = 'SUCCESS'
+                        if data is None:
                             data = client.get(url=next_url, endpoint=stream_name)
                     except Exception as err:
                         LOGGER.error('{}'.format(err))
@@ -482,36 +520,60 @@ class SnapchatAds:
                     # Reports stats streams de-nesting
                     if '_stats_' in stream_name:
                         for data_record in data.get(data_key_array, []):
+                            sub_request_status = data_record.get('sub_request_status')
+                            if sub_request_status and sub_request_status != 'SUCCESS':
+                                raise RuntimeError(data_record)
                             base_record = data_record.get(data_key_record, {})
-                            records = base_record.get('timeseries', [])
-                            for record in records:
-                                # Add parent base_record fields to record
-                                for key, val in base_record.items():
-                                    if key not in ('start_time', 'end_time', 'timeseries'):
+                            # A breakdown (one call per ad account for all its ads): the series
+                            # are under breakdown_stats.<entity>, one per ad, and the base
+                            # record's id is the ad account's.
+                            if stream_class.breakdown:
+                                series_owners = (base_record.get('breakdown_stats') or {}).get(stream_class.breakdown) or []
+                            else:
+                                series_owners = [base_record]
+                            for owner in series_owners:
+                                for record in owner.get('timeseries', []):
+                                    # Add parent base_record fields to record
+                                    for key, val in base_record.items():
+                                        if key not in ('start_time', 'end_time', 'timeseries', 'breakdown_stats'):
+                                            record[key] = val
+                                    if owner is not base_record:
+                                        # The ad's id, type and granularity (its start_time and
+                                        # end_time are the whole window's, not the day's).
+                                        for key, val in owner.items():
+                                            if key not in ('start_time', 'end_time', 'timeseries'):
+                                                record[key] = val
+
+                                    # De-nest stats
+                                    stats = record.get('stats', {})
+                                    for key, val in stats.items():
                                         record[key] = val
+                                    record.pop('stats', None)
 
-                                # De-nest stats
-                                stats = record.get('stats', {})
-                                for key, val in stats.items():
-                                    record[key] = val
-                                record.pop('stats', None)
+                                    # The ad account (scopes each account's rows) and, for daily
+                                    # rows, the day in the ad account's time zone (start_time is
+                                    # local midnight with its offset).
+                                    if parent == 'ad_account' and parent_id:
+                                        record['ad_account_id'] = parent_id
+                                    if record.get('granularity') == 'DAY' and record.get('start_time'):
+                                        record['date'] = str(record['start_time'])[:10]
 
-                                # transform record
-                                try:
-                                    transformed_record = self._decamelize_keys(record)
-                                except Exception as err:
-                                    LOGGER.error('{}'.format(err))
-                                    raise
+                                    # transform record
+                                    try:
+                                        transformed_record = self._decamelize_keys(record)
+                                    except Exception as err:
+                                        LOGGER.error('{}'.format(err))
+                                        raise
 
-                                # verify primary_keys are in tansformed_record
-                                if 'id' not in transformed_record or 'start_time' not in transformed_record:
-                                    LOGGER.error('Stream: {}, Missing key (id or start_time)'.format(
-                                        stream_name))
-                                    LOGGER.error('transformed_record: {}'.format(transformed_record))
-                                    raise RuntimeError
+                                    # verify primary_keys are in tansformed_record
+                                    if 'id' not in transformed_record or 'start_time' not in transformed_record:
+                                        LOGGER.error('Stream: {}, Missing key (id or start_time)'.format(
+                                            stream_name))
+                                        LOGGER.error('transformed_record: {}'.format(transformed_record))
+                                        raise RuntimeError
 
-                                transformed_data.append(transformed_record)
-                                # End for record in records
+                                    transformed_data.append(transformed_record)
+                                    # End for record in records
                             # End for data_record in array
                         # End stats stream
 
@@ -560,6 +622,15 @@ class SnapchatAds:
                                         stream_name, key))
                                     LOGGER.info('transformed_record: {}'.format(transformed_record))
                                     raise RuntimeError
+
+                            if stream_name == 'ad_accounts':
+                                # Only the ad accounts the config names (ad_account_ids), when it
+                                # names any; every row carries its ad account as ad_account_id.
+                                wanted = config.get('ad_account_ids') or []
+                                if wanted and transformed_record['id'] not in wanted:
+                                    continue
+                                transformed_record['ad_account_id'] = transformed_record['id']
+                                SEEN_AD_ACCOUNTS.add(transformed_record['id'])
 
                             transformed_data.append(transformed_record)
                             # End for data_record in array
@@ -744,10 +815,10 @@ class AdAccounts(SnapchatAds):
     path = 'organizations/{parent_id}/adaccounts'
     data_key_array = 'adaccounts'
     data_key_record = 'adaccount'
-    paging = False
+    paging = True
     parent = 'organization'
     params = {}
-    children = ['ad_account_stats_daily', 'ad_account_stats_hourly', 'audience_segments', 'pixels', 'media', 'creatives', 'phone_numbers', 'campaigns', 'ad_squads', 'ads']
+    children = ['ad_account_stats_daily', 'ad_account_stats_hourly', 'audience_segments', 'pixels', 'media', 'creatives', 'phone_numbers', 'campaigns', 'ad_squads', 'ads', 'ad_stats_daily']
     
 # Reference: https://developers.snapchat.com/api/docs/#get-ad-account-stats
 class AdAccountStatsDaily(SnapchatAds):
@@ -1046,27 +1117,30 @@ class Ads(SnapchatAds):
     paging = True
     parent = 'ad_account'
     params = {}
-    children = ['ad_stats_daily', 'ad_stats_hourly']
+    children = ['ad_stats_hourly']
     
-# Reference: https://developers.snapchat.com/api/docs/#get-ad-stats
+# Reference: https://developers.snapchat.com/api/docs/#get-ad-account-stats (breakdown=ad)
+# Every ad of an ad account in one call per 30-day window (Snapchat refuses DAY windows over 32
+# days), instead of one call per ad per window: rows are the same as ads/{id}/stats gives.
 class AdStatsDaily(SnapchatAds):
     tap_stream_id = 'ad_stats_daily'
-    great_grandparent_stream = 'organizations'
-    grandparent_stream = 'ad_accounts'
-    parent_stream = 'ads'
+    grandparent_stream = 'organizations'
+    parent_stream = 'ad_accounts'
     json_schema = 'schemas/shared/stats.json'
     key_properties = ['id', 'start_time']
     replication_method = 'INCREMENTAL' # query filtered
     replication_keys = ['end_time']
     bookmark_query_field_from = 'start_time'
     bookmark_query_field_to = 'end_time'
-    path = 'ads/{parent_id}/stats'
+    path = 'adaccounts/{parent_id}/stats'
     data_key_array = 'timeseries_stats'
     data_key_record = 'timeseries_stat'
     date_window_size = 30
     paging = False
-    parent = 'ad'
+    parent = 'ad_account'
+    breakdown = 'ad'
     params = {
+        'breakdown': 'ad',
         'fields': ALL_STATS_FIELDS,
         'granularity': 'DAY',
         'omit_empty': 'false',

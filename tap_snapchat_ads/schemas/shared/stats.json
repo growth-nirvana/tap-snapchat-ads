@@ -5,6 +5,9 @@
     "id": {
       "type": ["null", "string"]
     },
+    "ad_account_id": {
+      "type": ["null", "string"]
+    },
     "type": {
       "type": ["null", "string"]
     },
@@ -24,6 +27,10 @@
     "end_time": {
       "type": ["null", "string"],
       "format": "date-time"
+    },
+    "date": {
+      "type": ["null", "string"],
+      "format": "date"
     },
     "finalized_data_end_time": {
       "type": ["null", "string"],
