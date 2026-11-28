@@ -1,5 +1,5 @@
 import singer
-from tap_snapchat_ads.streams import STREAMS, ROOT_STREAMS, update_currently_syncing
+from tap_snapchat_ads.streams import STREAMS, ROOT_STREAMS, SEEN_AD_ACCOUNTS, update_currently_syncing
 
 LOGGER = singer.get_logger()
 
@@ -69,3 +69,11 @@ def sync(client, config, catalog, state):
     # remove currently_syncing at the end of the sync this will help in
     # edge case scenario by handling infinite loop of empty state file
     update_currently_syncing(state, None)
+
+    # Ad accounts the config names that no organization of the sign-in has: fail rather than
+    # finish as if they had no data (the sign-in lost access, or the id is wrong).
+    wanted = config.get('ad_account_ids') or []
+    if wanted and 'ad_accounts' in sync_streams:
+        missing = sorted(set(wanted) - SEEN_AD_ACCOUNTS)
+        if missing:
+            raise RuntimeError('ad accounts not found for this sign-in: {}'.format(', '.join(missing)))

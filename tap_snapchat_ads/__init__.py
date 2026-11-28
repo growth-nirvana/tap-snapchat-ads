@@ -17,7 +17,6 @@ REQUIRED_CONFIG_KEYS = [
     'refresh_token',
     'start_date',
     'user_agent',
-    'org_account_ids'
 ]
 
 def do_discover():
@@ -41,11 +40,28 @@ def maybe_parse_org_account_ids(config):
             # Fallback: treat as comma-separated string
             config["org_account_ids"] = [v.strip() for v in value.split(",") if v.strip()]
 
+def maybe_parse_ad_account_ids(config):
+    """ad_account_ids (optional): the only ad accounts to sync, as a list, a JSON list or a
+    comma-separated string. Missing or empty: every ad account of the organizations."""
+    value = config.get("ad_account_ids")
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            parsed = [v.strip() for v in value.split(",") if v.strip()]
+        value = parsed
+    if value is None:
+        value = []
+    if not isinstance(value, list):
+        raise ValueError("ad_account_ids must be a list or a comma-separated string")
+    config["ad_account_ids"] = [str(v).strip() for v in value if str(v).strip()]
+
 @singer.utils.handle_top_exception(LOGGER)
 def main():
 
     parsed_args = singer.utils.parse_args(REQUIRED_CONFIG_KEYS)
     maybe_parse_org_account_ids(parsed_args.config)
+    maybe_parse_ad_account_ids(parsed_args.config)
     with SnapchatClient(parsed_args.config['client_id'],
                         parsed_args.config['client_secret'],
                         parsed_args.config['refresh_token'],

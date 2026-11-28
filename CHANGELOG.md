@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 (aria branch, v0.3.0-aria.1)
+  * Organizations given by id alone (`org_account_ids` as ids) sync all their ad accounts; before, they synced none, so no campaign, ad squad, ad or stats either
+  * `org_account_ids` is optional (default: every organization of the sign-in); `ad_account_ids` limits the run to those ad accounts and fails it when one isn't found
+  * `ad_stats_daily` reads each ad account once per 30-day window with `breakdown=ad` (was one call per ad per window); rows carry `ad_account_id` and `date` (the ad account's day)
+  * Every record the API returns is written (entity streams whole; a re-read stats window whole), not only those after the bookmark
+  * Daily windows start and end on the ad account's midnights; `end_date` and `lookback_days` config
+
 ## 0.2.0
   * Handle `org_account_ids` config property as list or json-encoded string [#30](https://github.com/singer-io/tap-snapchat-ads/pull/30)
 

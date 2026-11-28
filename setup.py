@@ -3,8 +3,8 @@
 from setuptools import setup, find_packages
 
 setup(name='tap-snapchat-ads',
-      version='0.2.0',
-      description='Singer.io tap for extracting data from the Google Search Console API',
+      version='0.3.0',
+      description='Singer.io tap for extracting data from the Snapchat Marketing API',
       author='jeff.huth@bytecode.io',
       classifiers=['Programming Language :: Python :: 3 :: Only'],
       py_modules=['tap_snapchat_ads'],
