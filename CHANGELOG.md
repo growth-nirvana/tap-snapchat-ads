@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.2 (aria branch, v0.3.0-aria.3)
+  * Deleted ads keep their stats: `breakdown=ad` leaves them out, so each deleted ad that could have stats in a window is read with `ads/{id}/stats` (logged `DELETED AD STATS`)
+  * campaigns, ad_squads and ads list deleted ones too (`read_deleted_entities=true`, `deleted: true`)
+
 ## 0.3.1 (aria branch, v0.3.0-aria.2)
   * `end_date` bounds only the stats windows: an entity stream whose bookmark was after it (an org's ad accounts) was skipped, with every ad account under it
 

@@ -19,6 +19,9 @@
     "status": {
       "type": ["null", "string"]
     },
+    "deleted": {
+      "type": ["null", "boolean"]
+    },
     "campaign_id": {
       "type": ["null", "string"]
     },
