@@ -84,13 +84,27 @@ class FakeClient:
         if path.startswith("adaccounts/") and path.endswith("/ads"):
             account = path.split("/")[1]
             # One ad updated long before the bookmark: still written (read whole every run).
-            return {"request_status": "SUCCESS", "ads": [{"sub_request_status": "SUCCESS", "ad": {"id": f"{account}-ad-1", "ad_squad_id": "sq", "name": "Ad", "updated_at": "2020-01-01T00:00:00.000Z"}}]}
+            ads = [{"sub_request_status": "SUCCESS", "ad": {"id": f"{account}-ad-1", "ad_squad_id": "sq", "name": "Ad", "updated_at": "2020-01-01T00:00:00.000Z"}}]
+            if parse_qs(parsed.query).get("read_deleted_entities") == ["true"]:
+                ads += [
+                    # Deleted on 2026-03-04, within the window: its stats are read on its own.
+                    {"sub_request_status": "SUCCESS", "ad": {"id": f"{account}-gone", "deleted": True, "created_at": "2026-02-20T00:00:00.000Z", "updated_at": "2026-03-04T12:00:00.000Z"}},
+                    # Deleted long before the window (beyond the attribution lookback): not read.
+                    {"sub_request_status": "SUCCESS", "ad": {"id": f"{account}-old", "deleted": True, "created_at": "2025-01-01T00:00:00.000Z", "updated_at": "2025-02-01T00:00:00.000Z"}},
+                ]
+            return {"request_status": "SUCCESS", "ads": ads}
+        if path.startswith("ads/") and path.endswith("/stats"):
+            ad = path.split("/")[1]
+            return {"request_status": "SUCCESS", "timeseries_stats": [{"sub_request_status": "SUCCESS", "timeseries_stat": {
+                "id": ad, "type": "AD", "granularity": "DAY", "start_time": "2026-03-01T00:00:00.000-05:00", "end_time": "2026-03-11T00:00:00.000-04:00",
+                "timeseries": [{"start_time": "2026-03-04T00:00:00.000-05:00", "end_time": "2026-03-05T00:00:00.000-05:00", "stats": {"spend": 349131, "impressions": 37, "swipes": 0}}]}}]}
         raise AssertionError(f"unexpected call {path}")
 
 
 class AriaSyncTest(unittest.TestCase):
     def setUp(self):
         streams_mod.SEEN_AD_ACCOUNTS.clear()
+        SnapchatAds._deleted_ads = {}
         # Class-level params are shared between runs; start each test clean.
         for cls in streams_mod.STREAMS.values():
             cls.params.pop("start_time", None)
@@ -122,7 +136,7 @@ class AriaSyncTest(unittest.TestCase):
 
     def test_ad_stats_come_per_account_by_ad_breakdown(self):
         written, client = self.run_sync({"ad_account_ids": ["acct-1"]}, {"ad_stats_daily"})
-        rows = [r for s, r in written if s == "ad_stats_daily"]
+        rows = [r for s, r in written if s == "ad_stats_daily" and r["id"] != "acct-1-gone"]
         self.assertEqual(
             sorted((r["id"], r["date"], r["spend"]) for r in rows),
             [("acct-1-ad-1", "2026-03-01", 1000000), ("acct-1-ad-1", "2026-03-02", 2000000), ("acct-1-ad-2", "2026-03-03", 3000000)],
@@ -137,6 +151,24 @@ class AriaSyncTest(unittest.TestCase):
         # start_date's own day at the account's midnight, to the end of the account's today.
         self.assertEqual(stats_calls[0]["start_time"], ["2026-03-01T05:00:00Z"])
         self.assertEqual(stats_calls[0]["end_time"], ["2026-03-11T04:00:00Z"])
+
+    def test_deleted_ads_keep_their_stats(self):
+        # breakdown=ad leaves deleted ads out; each deleted ad that could have stats in the window
+        # is read on its own (ads/{id}/stats), with its ad account and day.
+        written, client = self.run_sync({"ad_account_ids": ["acct-1"]}, {"ad_stats_daily"})
+        gone = [r for s, r in written if s == "ad_stats_daily" and r["id"] == "acct-1-gone"]
+        self.assertEqual([(r["date"], r["spend"], r["impressions"], r["ad_account_id"]) for r in gone], [("2026-03-04", 349131, 37, "acct-1")])
+        paths = [p for p, _ in client.calls]
+        self.assertIn("ads/acct-1-gone/stats", paths)
+        self.assertNotIn("ads/acct-1-old/stats", paths)
+        q = [q for p, q in client.calls if p == "ads/acct-1-gone/stats"][0]
+        self.assertNotIn("breakdown", q)
+        self.assertEqual(q["granularity"], ["DAY"])
+
+    def test_ads_list_their_deleted_ones(self):
+        written, client = self.run_sync({"ad_account_ids": ["acct-1"]}, {"ads"})
+        self.assertEqual({r["id"]: r.get("deleted") for s, r in written if s == "ads"}, {"acct-1-ad-1": None, "acct-1-gone": True, "acct-1-old": True})
+        self.assertEqual([q.get("read_deleted_entities") for p, q in client.calls if p == "adaccounts/acct-1/ads"], [["true"]])
 
     def test_end_date_bounds_the_last_window(self):
         _, client = self.run_sync({"ad_account_ids": ["acct-2"], "end_date": "2026-03-05"}, {"ad_stats_daily"})
@@ -156,7 +188,7 @@ class AriaSyncTest(unittest.TestCase):
     def test_records_older_than_the_bookmark_are_written(self):
         state = {"bookmarks": {"ads": {"updated_at(parent_ad_account_id:acct-1)": "2026-03-01T00:00:00Z"}}}
         written, _ = self.run_sync({"ad_account_ids": ["acct-1"]}, {"ads"}, state)
-        self.assertEqual([r["id"] for s, r in written if s == "ads"], ["acct-1-ad-1"])
+        self.assertIn("acct-1-ad-1", [r["id"] for s, r in written if s == "ads"])
 
     def test_lookback_days_rereads_recent_days(self):
         state = {"bookmarks": {"ad_stats_daily": {"end_time(parent_ad_account_id:acct-1)": "2026-03-10T04:00:00Z"}}}

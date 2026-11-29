@@ -31,6 +31,9 @@
     "status": {
       "type": ["null", "string"]
     },
+    "deleted": {
+      "type": ["null", "boolean"]
+    },
     "type": {
       "type": ["null", "string"]
     },

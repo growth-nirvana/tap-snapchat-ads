@@ -239,6 +239,66 @@ class SnapchatAds:
         local = datetime(day.year, day.month, day.day, tzinfo=timezone)
         return local.astimezone(pytz.timezone('UTC')).strftime('%Y-%m-%dT%H:%M:%SZ')
 
+    # Deleted ads per ad account (id -> ad), listed once per run.
+    _deleted_ads = {}
+
+    def deleted_ads(self, client, ad_account_id):
+        """The ad account's deleted ads (read_deleted_entities, deleted: true)."""
+        if ad_account_id not in SnapchatAds._deleted_ads:
+            found = {}
+            next_url = '{}/adaccounts/{}/ads?{}'.format(
+                client.base_url, ad_account_id, urlencode({'read_deleted_entities': 'true', 'limit': 1000}))
+            while next_url:
+                data = client.get(url=next_url, endpoint='ads')
+                for entry in data.get('ads', []):
+                    ad = entry.get('ad') or {}
+                    if ad.get('deleted') is True and ad.get('id'):
+                        found[ad['id']] = ad
+                next_url = (data.get('paging') or {}).get('next_link')
+            SnapchatAds._deleted_ads[ad_account_id] = found
+        return SnapchatAds._deleted_ads[ad_account_id]
+
+    def deleted_ad_stats(self, client, config, ad_account_id, params, seen):
+        """Stats of the account's deleted ads for this window. breakdown=ad leaves deleted ads out
+        (read_deleted_entities or not) while the account's totals keep them, so each deleted ad that
+        could have stats in the window (created before its end; last updated, i.e. deleted, no
+        earlier than the attribution lookback before its start) is read on its own, as
+        ads/{id}/stats gives them. Each is logged (DELETED AD STATS) for the run's record."""
+        if str(config.get('include_deleted_ads', 'true')).lower() == 'false':
+            return []
+        start = strptime_to_utc(params['start_time'])
+        end = strptime_to_utc(params['end_time'])
+        lookback = timedelta(days=int(config.get('lookback_days') or 28))
+        rows = []
+        for ad_id, ad in sorted(self.deleted_ads(client, ad_account_id).items()):
+            if ad_id in seen:
+                continue
+            created = strptime_to_utc(ad['created_at']) if ad.get('created_at') else None
+            updated = strptime_to_utc(ad['updated_at']) if ad.get('updated_at') else None
+            if (created and created >= end) or (updated and updated + lookback < start):
+                continue
+            query = {k: v for k, v in params.items() if k != 'breakdown'}
+            data = client.get(url='{}/ads/{}/stats?{}'.format(client.base_url, ad_id, urlencode(query)), endpoint='ad_stats_daily')
+            count = 0
+            for entry in data.get('timeseries_stats', []):
+                if entry.get('sub_request_status') not in (None, 'SUCCESS'):
+                    raise RuntimeError(entry)
+                base = entry.get('timeseries_stat') or {}
+                for record in base.get('timeseries', []):
+                    for key, val in base.items():
+                        if key not in ('start_time', 'end_time', 'timeseries'):
+                            record[key] = val
+                    for key, val in (record.pop('stats', None) or {}).items():
+                        record[key] = val
+                    record['ad_account_id'] = ad_account_id
+                    if record.get('granularity') == 'DAY' and record.get('start_time'):
+                        record['date'] = str(record['start_time'])[:10]
+                    rows.append(self._decamelize_keys(record))
+                    count += 1
+            LOGGER.info('DELETED AD STATS ad_account={} ad={} window={}..{} rows={}'.format(
+                ad_account_id, ad_id, params['start_time'], params['end_time'], count))
+        return rows
+
     # To reset hours in local
     def remove_hours_local(self, dttm, timezone):
         """
@@ -638,6 +698,10 @@ class SnapchatAds:
                             # End for data_record in array
                         # End non-stats stream
 
+                    if stream_class.breakdown == 'ad' and parent_id:
+                        transformed_data += self.deleted_ad_stats(
+                            client, config, parent_id, params, {r['id'] for r in transformed_data})
+
                     if not transformed_data or transformed_data is None:
                         LOGGER.info('No transformed data for data = {}'.format(data))
                         total_records = 0
@@ -978,7 +1042,8 @@ class Campaigns(SnapchatAds):
     data_key_record = 'campaign'
     paging = True
     parent = 'ad_account'
-    params = {}
+    # Deleted ones too (deleted: true): their ads' past stats still count.
+    params = {'read_deleted_entities': 'true'}
     children = ['campaign_stats_daily', 'campaign_stats_hourly']
     
 # Reference: https://developers.snapchat.com/api/docs/#get-campaign-stats
@@ -1048,7 +1113,7 @@ class AdSquads(SnapchatAds):
     data_key_record = 'adsquad'
     paging = True
     parent = 'ad_account'
-    params = {}
+    params = {'read_deleted_entities': 'true'}
     children = ['ad_squad_stats_daily', 'ad_squad_stats_hourly']
     
 # Reference: https://developers.snapchat.com/api/docs/#get-ad-squad-stats
@@ -1118,7 +1183,7 @@ class Ads(SnapchatAds):
     data_key_record = 'ad'
     paging = True
     parent = 'ad_account'
-    params = {}
+    params = {'read_deleted_entities': 'true'}
     children = ['ad_stats_hourly']
     
 # Reference: https://developers.snapchat.com/api/docs/#get-ad-account-stats (breakdown=ad)

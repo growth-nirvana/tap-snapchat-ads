@@ -25,6 +25,9 @@
     "status": {
       "type": ["null", "string"]
     },
+    "deleted": {
+      "type": ["null", "boolean"]
+    },
     "objective": {
       "type": ["null", "string"]
     },
