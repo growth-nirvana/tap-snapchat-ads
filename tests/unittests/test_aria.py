@@ -144,6 +144,15 @@ class AriaSyncTest(unittest.TestCase):
         self.assertEqual(q["start_time"], ["2026-03-01T08:00:00Z"])
         self.assertEqual(q["end_time"], ["2026-03-06T08:00:00Z"])
 
+    def test_end_date_never_skips_the_ad_accounts(self):
+        # A history chunk ending before the ad accounts' last update still lists them (staging run
+        # 7ef2031b: the org's ad_accounts bookmark was after end_date, so none were listed).
+        state = {"bookmarks": {"ad_accounts": {"updated_at(parent_organization_id:org-1)": "2026-03-09T00:00:00Z"}}}
+        written, client = self.run_sync({"ad_account_ids": ["acct-1"], "end_date": "2026-03-02"}, {"ad_stats_daily"}, state)
+        self.assertEqual({r["ad_account_id"] for s, r in written}, {"acct-1"})
+        q = [q for p, q in client.calls if p == "adaccounts/acct-1/stats"][0]
+        self.assertEqual(q["end_time"], ["2026-03-03T05:00:00Z"])
+
     def test_records_older_than_the_bookmark_are_written(self):
         state = {"bookmarks": {"ads": {"updated_at(parent_ad_account_id:acct-1)": "2026-03-01T00:00:00Z"}}}
         written, _ = self.run_sync({"ad_account_ids": ["acct-1"]}, {"ads"}, state)

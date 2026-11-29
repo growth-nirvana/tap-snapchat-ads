@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.1 (aria branch, v0.3.0-aria.2)
+  * `end_date` bounds only the stats windows: an entity stream whose bookmark was after it (an org's ad accounts) was skipped, with every ad account under it
+
 ## 0.3.0 (aria branch, v0.3.0-aria.1)
   * Organizations given by id alone (`org_account_ids` as ids) sync all their ad accounts; before, they synced none, so no campaign, ad squad, ad or stats either
   * `org_account_ids` is optional (default: every organization of the sign-in); `ad_account_ids` limits the run to those ad accounts and fails it when one isn't found

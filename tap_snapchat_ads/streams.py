@@ -369,8 +369,10 @@ class SnapchatAds:
 
         # Convert to datetimes in local/ad account timezone
         now_datetime = utils.now()
-        if config.get('end_date'):
-            # The last day to read (inclusive): windows end at its end, not now.
+        if config.get('end_date') and bookmark_query_field_from and bookmark_query_field_to:
+            # The last day to read (inclusive): the stats' windows end at its end, not now. Only
+            # the stats: an entity stream is one listing, and a bookmark (updated_at) later than
+            # end_date would skip it, and with it its children (every ad account of an org).
             end_date_dttm = strptime_to_utc(config['end_date']) + timedelta(days=1)
             if end_date_dttm < now_datetime:
                 now_datetime = end_date_dttm
